@@ -10,12 +10,14 @@ from homeassistant.components.light import (
     ATTR_RGB_COLOR,
     ColorMode,
     LightEntity,
+    filter_supported_color_modes,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity import EntityCategory
 
-from .entity_helpers import device_info, iter_specs
+from .entity_helpers import device_info, entity_available, iter_specs
 
 
 async def async_setup_entry(
@@ -37,12 +39,18 @@ class HuaweiAdapterLight(LightEntity):
         metadata = spec.metadata
         self._attr_unique_id = f"{context.home_id}_{context.dev_id}_{spec.key}"
         self._attr_name = spec.name or context.name
+        if metadata and metadata.get("entity_category") in {"config", "diagnostic"}:
+            self._attr_entity_category = EntityCategory(metadata.get("entity_category"))
         self._attr_has_entity_name = True
         self._attr_should_poll = False
-        modes = metadata.get("supported_color_modes", {"onoff"})
-        self._attr_supported_color_modes = {
-            ColorMode(mode) for mode in modes
+        modes = {
+            ColorMode(mode)
+            for mode in metadata.get("supported_color_modes", {"onoff"})
         }
+        # Use HA's own capability normalization.  Product adapters still
+        # declare the device capability; this only removes HA-implied ONOFF
+        # and BRIGHTNESS modes before LightEntity validates the set.
+        self._attr_supported_color_modes = filter_supported_color_modes(modes)
         if metadata.get("min_color_temp_kelvin") is not None:
             self._attr_min_color_temp_kelvin = int(
                 metadata["min_color_temp_kelvin"]
@@ -58,7 +66,7 @@ class HuaweiAdapterLight(LightEntity):
 
     @property
     def available(self) -> bool:
-        return self._device_context.available
+        return entity_available(self._device_context, self._spec)
 
     def _state(self, key: str, default: Any = None) -> Any:
         return self._spec.state(self._device_context).get(key, default)

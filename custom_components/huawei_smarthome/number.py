@@ -8,8 +8,9 @@ from homeassistant.components.number import NumberEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity import EntityCategory
 
-from .entity_helpers import device_info, iter_specs
+from .entity_helpers import device_info, entity_available, iter_specs
 
 
 async def async_setup_entry(
@@ -35,6 +36,8 @@ class HuaweiAdapterNumber(NumberEntity):
         self._attr_native_max_value = float(metadata["max"])
         self._attr_native_step = float(metadata.get("step", 1))
         self._attr_native_unit_of_measurement = metadata.get("unit")
+        if metadata and metadata.get("entity_category") in {"config", "diagnostic"}:
+            self._attr_entity_category = EntityCategory(metadata.get("entity_category"))
         self._attr_has_entity_name = True
         self._attr_should_poll = False
 
@@ -44,7 +47,7 @@ class HuaweiAdapterNumber(NumberEntity):
 
     @property
     def available(self) -> bool:
-        return self._device_context.available
+        return entity_available(self._device_context, self._spec)
 
     @property
     def native_value(self) -> float | None:

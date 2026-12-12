@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from ..domain.models import (
     RemoteDeviceDescriptor,
     RemoteServiceState,
     is_older_remote_timestamp,
+    parse_remote_timestamp,
 )
 from ..mqtt.commands import HuaweiCommandGateway
 from ..mqtt.protocol import decode_message
 from ..mqtt_client import HuaweiMqttClient
-from .api import EntitySpec, HuaweiProductAdapter
+from .api import EntityAction, EntitySpec, HuaweiProductAdapter
 
 
 class DeviceContext:
@@ -41,6 +43,9 @@ class DeviceContext:
             if service.reported_timestamp
         }
         self._listeners: set[Callable[[], None]] = set()
+        self._service_update_listeners: set[
+            Callable[[str, Mapping[str, Any], str | None], None]
+        ] = set()
 
     @property
     def key(self) -> tuple[str, str]:
@@ -72,6 +77,26 @@ class DeviceContext:
             return ()
         return self.adapter.entities(self)
 
+    def service_actions(self) -> Mapping[str, EntityAction]:
+        """Return adapter-declared integration service actions."""
+
+        provider = getattr(self.adapter, "service_actions", None)
+        if provider is None:
+            return {}
+        return provider(self)
+
+    async def async_run_service(
+        self,
+        name: str,
+        data: Mapping[str, Any],
+    ) -> None:
+        """Run one adapter-declared integration service action."""
+
+        action = self.service_actions().get(name)
+        if action is None:
+            raise ValueError(f"adapter service is unavailable: {name}")
+        await action(self, data)
+
     def has_service(self, sid: str) -> bool:
         if sid in self._state:
             return True
@@ -88,6 +113,12 @@ class DeviceContext:
 
     def service_state(self, sid: str) -> Mapping[str, Any]:
         return dict(self._state.get(sid, {}))
+
+    def service_updated_at(self, sid: str) -> datetime | None:
+        """Return the last device-reported update time for one service."""
+
+        timestamp = self._timestamps.get(sid)
+        return parse_remote_timestamp(timestamp) if timestamp else None
 
     async def async_send_service(
         self,
@@ -108,13 +139,41 @@ class DeviceContext:
     def remove_state_listener(self, listener: Callable[[], None]) -> None:
         self._listeners.discard(listener)
 
+    def add_service_update_listener(
+        self,
+        listener: Callable[[str, Mapping[str, Any], str | None], None],
+    ) -> None:
+        """Subscribe to accepted live MQTT service updates."""
+
+        self._service_update_listeners.add(listener)
+
+    def remove_service_update_listener(
+        self,
+        listener: Callable[[str, Mapping[str, Any], str | None], None],
+    ) -> None:
+        self._service_update_listeners.discard(listener)
+
     def handle_mqtt_message(self, payload: bytes) -> bool:
         """Handle ACKs and raw device state without interpreting product semantics."""
 
         if self.command_gateway.handle_message(payload):
             return True
         message = decode_message(payload)
-        if message is None or message.notify_type != "deviceDataChanged":
+        if message is None:
+            return False
+        if message.notify_type == "deviceStatus":
+            if message.body.get("devId") != self.dev_id:
+                return False
+            status = message.body.get("status")
+            if status not in {"online", "offline"}:
+                return False
+            online = status == "online"
+            if self.descriptor.online == online:
+                return False
+            self.descriptor = replace(self.descriptor, online=online)
+            self._notify_state_changed()
+            return True
+        if message.notify_type != "deviceDataChanged":
             return False
         if message.body.get("devId") != self.dev_id:
             return False
@@ -124,6 +183,7 @@ class DeviceContext:
         changed = self.descriptor.online is not True
         if changed:
             self.descriptor = replace(self.descriptor, online=True)
+        updates: list[tuple[str, Mapping[str, Any], str | None]] = []
         for item in services:
             if not isinstance(item, Mapping):
                 continue
@@ -131,14 +191,20 @@ class DeviceContext:
             data = item.get("data")
             if not isinstance(sid, str) or not isinstance(data, Mapping):
                 continue
+            timestamp = item.get("ts")
+            timestamp = timestamp if isinstance(timestamp, str) else None
+            if not self._should_accept_live_update(sid, data, timestamp):
+                continue
             changed = self._merge_state(
                 sid,
                 data,
-                item.get("ts"),
+                timestamp,
             ) or changed
+            updates.append((sid, dict(data), timestamp))
+        self._notify_service_updates(updates)
         if changed:
             self._notify_state_changed()
-        return changed
+        return changed or bool(updates)
 
     def apply_state_snapshot(
         self,
@@ -178,6 +244,22 @@ class DeviceContext:
     def close(self) -> None:
         self.command_gateway.close()
         self._listeners.clear()
+        self._service_update_listeners.clear()
+
+    def _should_accept_live_update(
+        self,
+        sid: str,
+        data: Mapping[str, Any],
+        timestamp: str | None,
+    ) -> bool:
+        previous_timestamp = self._timestamps.get(sid)
+        if is_older_remote_timestamp(timestamp, previous_timestamp):
+            return False
+        if timestamp and previous_timestamp == timestamp:
+            return False
+        if not timestamp and dict(data) == self._state.get(sid, {}):
+            return False
+        return True
 
     def _merge_state(
         self,
@@ -200,3 +282,11 @@ class DeviceContext:
     def _notify_state_changed(self) -> None:
         for listener in tuple(self._listeners):
             listener()
+
+    def _notify_service_updates(
+        self,
+        updates: list[tuple[str, Mapping[str, Any], str | None]],
+    ) -> None:
+        for sid, data, timestamp in updates:
+            for listener in tuple(self._service_update_listeners):
+                listener(sid, data, timestamp)

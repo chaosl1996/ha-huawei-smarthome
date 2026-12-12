@@ -9,6 +9,8 @@ import json
 import logging
 from typing import Any, Protocol
 
+import paho.mqtt.client as mqtt
+
 from .errors import HuaweiSmartHomeError
 from .domain.models import ConnectionState, MqttConnectionSettings
 
@@ -292,8 +294,6 @@ class PahoMqttTransport:
 
     async def connect(self, settings: MqttConnectionSettings) -> None:
         """Connect and wait for CONNACK."""
-
-        import paho.mqtt.client as mqtt
 
         await self.disconnect()
         self._loop = asyncio.get_running_loop()

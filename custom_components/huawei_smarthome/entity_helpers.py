@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 
 from .device_adapters.api import EntitySpec
 from .device_adapters.context import DeviceContext
@@ -34,6 +34,14 @@ def device_info(context: DeviceContext) -> DeviceInfo:
     )
 
 
+def entity_available(context: DeviceContext, spec: EntitySpec) -> bool:
+    """Return availability using the product override when provided."""
+
+    if spec.availability is not None:
+        return spec.availability(context)
+    return context.available
+
+
 class AdapterEntityMixin:
     """Common lifecycle and state helpers for every generic HA platform."""
 
@@ -42,6 +50,8 @@ class AdapterEntityMixin:
         self._spec = spec
         self._attr_unique_id = f"{context.home_id}_{context.dev_id}_{spec.key}"
         self._attr_name = spec.name or spec.key
+        if spec.metadata and spec.metadata.get("entity_category") in {"config", "diagnostic"}:
+            self._attr_entity_category = EntityCategory(spec.metadata.get("entity_category"))
         self._attr_has_entity_name = True
         self._attr_should_poll = False
 
@@ -51,7 +61,7 @@ class AdapterEntityMixin:
 
     @property
     def available(self) -> bool:
-        return self._device_context.available
+        return entity_available(self._device_context, self._spec)
 
     def _state_value(self, key: str, default: Any = None) -> Any:
         return self._spec.state(self._device_context).get(key, default)
